@@ -1,0 +1,23 @@
+name: kubectl (checksum-pinned)
+description: >-
+  The runner image in k3s has no kubectl, and the pod is deleted after the job, so nothing is cached.
+  One place to bump at a k3s upgrade.
+inputs:
+  version:
+    description: kubectl version, = the cluster (k3s v1.31.5+k3s1)
+    default: v1.31.5
+  sha256:
+    description: dl.k8s.io …/linux/amd64/kubectl.sha256 of that version
+    default: fbecbfd375b3686002c2e81d51c390172f5ffba3d6b47920d55342cb03f557af
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        KUBECTL_VERSION: ${{ inputs.version }}
+        KUBECTL_SHA256: ${{ inputs.sha256 }}
+      run: |
+        curl -fsSLo "$RUNNER_TEMP/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+        echo "${KUBECTL_SHA256}  $RUNNER_TEMP/kubectl" | sha256sum -c -
+        chmod +x "$RUNNER_TEMP/kubectl"
+        echo "$RUNNER_TEMP" >> "$GITHUB_PATH"

@@ -1,0 +1,37 @@
+# Nightly build of develop against evilflowers-worker's master, redeployed to evilflowers-dev when anything moved.
+#
+# This only dispatches docker-publish.yml on develop with `nightly: true`; that run resolves the kit's master,
+# tests, and skips the build and deploy when :develop already holds this commit and that worker revision. It writes
+# nothing to the repository. Every run is an LGTM record: {service_name="github-actions"} | event_name="nightly.build".
+#
+# Why a separate file: `schedule` runs on the default branch (main) with github.ref = main, while the deploy is the
+# develop run's. A workflow_dispatch made with GITHUB_TOKEN does start a run (a push made with it would not).
+# The schedule fires once this file is on main (the next develop → main merge); until then, run it by hand.
+#
+# 02:17 UTC (03:17 CET): a restart requeues an extraction in progress (strategy Recreate, SIGTERM requeue).
+
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+  # The kit can start it on its own push (needs a token with access to this repository).
+  repository_dispatch:
+    types: [ evilflowers-worker-pushed ]
+
+permissions:
+  actions: write       # dispatch docker-publish.yml
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build and deploy develop against evilflowers-worker master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" --ref develop \
+            -f nightly=true -f reason="nightly (${TRIGGER})"
+          echo "Dispatched docker-publish.yml on develop (nightly, ${TRIGGER})." >> "$GITHUB_STEP_SUMMARY"

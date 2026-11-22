@@ -1,0 +1,34 @@
+@startuml sequence-nightly-build
+!include elvira.iuml
+' What: every night CI builds develop against evilflowers-worker's current master without committing anything; when the image already holds that commit and worker revision it stops, otherwise it builds and redeploys evilflowers-dev; deploys and nights are LGTM events from service.name=github-actions.
+' Kind: UML sequence diagram, one nightly run. Scope: image-service's CI; the kit repository, GHCR and k3s appear only as receivers.
+' Source: .github/workflows/nightly.yml, docker-publish.yml, .github/scripts/otlp-event.sh; knowledge Proposals/CI-Deploy-Unification (proposed) for the event contract (2026-11-22)
+title Nightly build against evilflowers-worker master (image-service, 2026-11-22)
+participant "nightly.yml\n(schedule 02:17 UTC)" as nightly
+participant "docker-publish.yml\ntest" as test <<focus>>
+participant "evilflowers-worker\n(GitHub, master)" as kit
+participant "docker-publish.yml\nbuild-and-push" as build
+participant "GHCR" as ghcr
+participant "docker-publish.yml\ndeploy (elvira-k3s)" as deploy
+participant "evilflowers-dev\n(k3s ns, Deployment image)" as k3s
+participant "docker-publish.yml\nnightly-record (elvira-k3s)" as record
+participant "alloy-node\nOTLP/HTTP :4318" as alloy
+
+nightly -> test : workflow_dispatch --ref develop, nightly=true
+test -> kit : uv lock --upgrade-package evilflowers-worker (git fetch master)
+test -> test : ruff, pytest against that kit; artifact uv-lock
+test -> build : worker revision, tested uv.lock
+build -> ghcr : imagetools inspect :develop (labels)
+alt :develop holds this commit and this worker revision
+  build -> build : skip: nothing built, nothing restarted
+else anything moved
+  build -> ghcr : push :develop, :sha-<short>, label org.evilflowers.worker.revision
+  build -> deploy : digest
+  deploy -> k3s : rollout restart, rollout status, digest check
+  deploy -[$accent_msg()]> alloy : log record + span "deploy" (event.name=deployment, evilflowers.worker.revision)
+end
+record -[$accent_msg()]> alloy : log record (event.name=nightly.build,\noutcome unchanged | deployed | failed | cancelled)
+
+$legend_live_proposed()
+footer ELVIRA · FIIT STU · evilflowers-image-service · docs/diagrams/sequence-nightly-build.puml
+@enduml

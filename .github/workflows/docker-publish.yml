@@ -5,6 +5,17 @@
 #   tag v*.*.*       → test, push :<version> :sha-<short>         (no deploy)
 #   pull request     → test, build (no push)
 #   manual           → as a push of the chosen ref
+#   nightly          → nightly.yml dispatches this on develop with `nightly: true`: as a push to develop, but
+#                      skipped when :develop already holds this commit and this evilflowers-worker revision
+#
+# evilflowers-worker is referenced by branch (`master`, pyproject.toml). Every run resolves that branch afresh
+# (`uv lock --upgrade-package evilflowers-worker` in `test`), tests against it, and builds the image from exactly
+# the lock it tested (artifact `uv-lock`). The resolved commit is the image label org.evilflowers.worker.revision.
+# Nothing is committed back: the uv.lock in git is only what a local `uv sync` installs.
+#
+# Every deploy, succeeded or failed, is an LGTM event (.github/scripts/otlp-event.sh): a Loki log record and a
+# Tempo span `deploy` from service.name=github-actions, carrying the commit, digest and evilflowers-worker revision.
+# Every nightly run is one more record, `nightly.build`, with its outcome (unchanged, deployed, failed, cancelled).
 #
 # Deploy (contract: knowledge base, Cookbooks/Deploy-a-Service §4 and CI-Runner): the dev
 # Deployment `image` runs this image on a floating tag with imagePullPolicy Always, so a new
@@ -27,6 +38,15 @@ on:
   pull_request:
     branches: [ "main", "develop" ]
   workflow_dispatch:
+    inputs:
+      reason:
+        description: Why this run (recorded in the deploy event)
+        required: false
+        default: manual
+      nightly:
+        description: Skip the build and deploy when the image already holds this commit and worker revision
+        type: boolean
+        default: false
 
 # Concurrency is per job, not per workflow: a newer push to the same ref cancels the older
 # test/build, while `deploy` has its own group that never cancels, so a rollout in progress
@@ -55,12 +75,30 @@ jobs:
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
     env:
       TEST_REDIS_URL: redis://localhost:6379/15
+    outputs:
+      worker-rev: ${{ steps.worker.outputs.rev }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
           enable-cache: true
+      # The kit's master as of now. With `rev = "<sha>"` in place of `branch = "master"` (a hold on a known-good
+      # commit), this resolves to that commit.
+      - name: Resolve evilflowers-worker master
+        id: worker
+        run: |
+          uv lock --upgrade-package evilflowers-worker
+          rev=$(grep -o 'evilflowers-worker?[^#"]*#[0-9a-f]*' uv.lock | head -n1 | cut -d'#' -f2)
+          [ -n "$rev" ] || { echo "::error::no evilflowers-worker in uv.lock"; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "evilflowers-worker: $rev"
+      # build-and-push builds from this exact lock, so the image holds the kit that was tested.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uv-lock
+          path: uv.lock
+          retention-days: 7
       # Core + dev group only (pyproject.toml).
       - name: Install
         run: uv sync --locked
@@ -80,12 +118,20 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      WORKER_REV: ${{ needs.test.outputs.worker-rev }}
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      skipped: ${{ steps.current.outputs.skip }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: The tested uv.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: uv-lock
 
       # A buildx builder: the `gha` layer cache needs it.
       - uses: docker/setup-buildx-action@v3
@@ -98,8 +144,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Nightly only: nothing new since the last image of this branch → no build, no restart.
+      - name: Already built?
+        id: current
+        if: inputs.nightly
+        run: |
+          image="${REGISTRY}/${IMAGE_NAME,,}:${GITHUB_REF_NAME}"
+          # One image, or an index with an attestation next to it: take the config that has labels.
+          labels=$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' 2>/dev/null \
+            | jq -c 'if has("config") then .config.Labels else ([.[] | .config.Labels // empty] | first) end // {}' \
+            || echo '{}')
+          built_worker=$(jq -r '."org.evilflowers.worker.revision" // ""' <<< "$labels")
+          built_commit=$(jq -r '."org.opencontainers.image.revision" // ""' <<< "$labels")
+          echo "$image: commit ${built_commit:-?}, evilflowers-worker ${built_worker:-?}"
+          if [ "$built_worker" = "$WORKER_REV" ] && [ "$built_commit" = "$GITHUB_SHA" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "### Nightly: current" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`$image\` already holds commit \`${GITHUB_SHA::7}\` and evilflowers-worker \`${WORKER_REV::7}\`; nothing built or deployed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Extract metadata for Docker
         id: meta
+        if: steps.current.outputs.skip != 'true'
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -108,9 +176,12 @@ jobs:
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=sha
+          labels: |
+            org.evilflowers.worker.revision=${{ env.WORKER_REV }}
 
       - name: Build and push Docker image
         id: build
+        if: steps.current.outputs.skip != 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -126,46 +197,52 @@ jobs:
             IMAGE_TAG=${{ github.ref_name }}@${{ github.sha }}
 
       - name: Summary
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.current.outputs.skip != 'true'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           {
             echo "### Image"
             echo
             echo '```'
-            echo "${{ steps.meta.outputs.tags }}"
-            echo "digest: ${{ steps.build.outputs.digest }}"
+            echo "$TAGS"
+            echo "digest: $DIGEST"
+            echo "evilflowers-worker: $WORKER_REV"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    needs: build-and-push
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
+    needs: [ test, build-and-push ]
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
+      && needs.build-and-push.outputs.skipped != 'true'
     runs-on: elvira-k3s            # ARC scale set in k3s (knowledge: roles/github_runner)
     environment:
       name: development
     concurrency:
       group: deploy-image-evilflowers-dev
       cancel-in-progress: false
-    permissions: {}
+    permissions:
+      contents: read     # checkout of .github (kubectl action, event script)
     env:
       NAMESPACE: evilflowers-dev
       # Space-separated Deployments that run this image.
       DEPLOYMENTS: image
       DIGEST: ${{ needs.build-and-push.outputs.digest }}
-      KUBECTL_VERSION: v1.31.5     # = the cluster (k3s v1.31.5+k3s1)
-      KUBECTL_SHA256: fbecbfd375b3686002c2e81d51c390172f5ffba3d6b47920d55342cb03f557af   # dl.k8s.io …/linux/amd64/kubectl.sha256
+      WORKER_REV: ${{ needs.test.outputs.worker-rev }}
     steps:
-      # The runner image has no kubectl. The pod is deleted after the job, so nothing is cached.
-      - name: kubectl ${{ env.KUBECTL_VERSION }} (checksum-pinned)
-        run: |
-          curl -fsSLo "$RUNNER_TEMP/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
-          echo "${KUBECTL_SHA256}  $RUNNER_TEMP/kubectl" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/kubectl"
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      # The local kubectl action and the event script only.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      - uses: ./.github/actions/kubectl
 
       # In-cluster credentials: the pod's ServiceAccount arc-deployer.
       - name: Restart onto the new :develop
         run: |
+          echo "DEPLOY_START_NS=$(date +%s%N)" >> "$GITHUB_ENV"
           for deployment in $DEPLOYMENTS; do
             kubectl -n "$NAMESPACE" rollout restart "deployment/$deployment"
           done
@@ -198,13 +275,43 @@ jobs:
           done
           exit "$failed"
 
+      # Succeeded or failed, never fails the job. Loki: {service_name="github-actions"} | event_name="deployment"
+      - name: Record the deploy in LGTM
+        if: always()
+        env:
+          EVENT_NAME: deployment
+          OUTCOME: ${{ job.status == 'success' && 'succeeded' || 'failed' }}
+          ENVIRONMENT: development
+          SPAN_NAME: deploy
+          START_NS: ${{ env.DEPLOY_START_NS }}
+          OTLP_FALLBACK_SELECTOR: app.kubernetes.io/name=image
+          TRIGGER: ${{ github.event_name }}
+          REASON: ${{ inputs.reason || github.event_name }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          export BODY="deployment ${DEPLOYMENTS} ${OUTCOME}"
+          export ATTRS="k8s.deployment.name=${DEPLOYMENTS}
+          deployment.status=${OUTCOME}
+          evilflowers.deployments=${DEPLOYMENTS}
+          container.image.name=${IMAGE}
+          oci.manifest.digest=${DIGEST}
+          evilflowers.worker.revision=${WORKER_REV}
+          evilflowers.deploy.trigger=${TRIGGER}
+          evilflowers.deploy.reason=${REASON}"
+          bash .github/scripts/otlp-event.sh
+
       - name: Summary
         if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          TRIGGER: ${{ github.event_name }}
+          REASON: ${{ inputs.reason || 'push' }}
         run: |
           {
-            echo "### Deploy to ${NAMESPACE}: ${{ job.status }}"
+            echo "### Deploy to ${NAMESPACE}: ${JOB_STATUS}"
             echo
-            echo "Digest \`${DIGEST}\`, commit \`${GITHUB_SHA::7}\`."
+            echo "Digest \`${DIGEST}\`, commit \`${GITHUB_SHA::7}\`, evilflowers-worker \`${WORKER_REV::7}\`."
+            echo "Trigger: ${TRIGGER} (${REASON})."
             echo
             echo '```'
             kubectl -n "$NAMESPACE" get pods -o wide \
@@ -216,4 +323,53 @@ jobs:
             echo "- Loki: \`{namespace=\"${NAMESPACE}\", service_name=\"image\"} | json\`"
             echo "- Mimir: \`image_task_duration_seconds_bucket\`, \`image_job_outcome_total\`, \`image_figures_regions_total\`"
             echo "- Pyroscope: \`{service_name=\"image\", namespace=\"${NAMESPACE}\"}\`"
+            echo "- Deploys: \`{service_name=\"github-actions\"} | event_name=\"deployment\" | k8s_deployment_name=\"image\"\`"
+            echo "- Nightly: \`{service_name=\"github-actions\"} | event_name=\"nightly.build\"\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # One record per nightly run, whatever happened, so a quiet night is visible too.
+  nightly-record:
+    needs: [ test, build-and-push, deploy ]
+    if: always() && inputs.nightly
+    runs-on: elvira-k3s            # inside k3s: the node's Alloy receives OTLP (knowledge: CI-Runner)
+    permissions:
+      contents: read     # checkout of .github (kubectl action, event script)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      # Only to find a node's Alloy while the runner pods lack ELVIRA_OTLP_HTTP_ENDPOINT / HOST_IP.
+      - uses: ./.github/actions/kubectl
+
+      - name: Record the nightly build in LGTM
+        env:
+          EVENT_NAME: nightly.build
+          ENVIRONMENT: development
+          NAMESPACE: evilflowers-dev
+          OTLP_FALLBACK_SELECTOR: app.kubernetes.io/name=image
+          TEST: ${{ needs.test.result }}
+          BUILD: ${{ needs.build-and-push.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+          SKIPPED: ${{ needs.build-and-push.outputs.skipped }}
+          WORKER_REV: ${{ needs.test.outputs.worker-rev }}
+        run: |
+          if [ "$TEST" = cancelled ] || [ "$BUILD" = cancelled ] || [ "$DEPLOY" = cancelled ]; then
+            OUTCOME=cancelled
+          elif [ "$TEST" != success ] || [ "$BUILD" != success ]; then
+            OUTCOME=failed
+          elif [ "$SKIPPED" = true ]; then
+            OUTCOME=unchanged
+          elif [ "$DEPLOY" = success ]; then
+            OUTCOME=deployed
+          else
+            OUTCOME=failed
+          fi
+          export OUTCOME
+          export BODY="nightly build ${OUTCOME} (evilflowers-worker ${WORKER_REV::7})"
+          export ATTRS="k8s.deployment.name=image
+          evilflowers.worker.revision=${WORKER_REV}
+          evilflowers.nightly.test=${TEST}
+          evilflowers.nightly.build=${BUILD}
+          evilflowers.nightly.deploy=${DEPLOY}"
+          bash .github/scripts/otlp-event.sh

@@ -113,12 +113,13 @@ src/evilflowers_image/
 ├── captions.py        the Ollama captioner and the answer parser
 ├── metrics.py         the figures' own metrics (regions, caption duration)
 └── settings.py        `Settings(WorkerSettings, JudgeSettings)`: the figures' own fields
-docs/diagrams/         `sequence-figure-decision` (.puml, .svg, .png) and the ELVIRA theme copy
+docs/diagrams/         `sequence-figure-decision`, `sequence-nightly-build` (.puml, .png) and the ELVIRA theme copy
 ```
 
 The Celery configuration, the catalog client, the job protocol, shutdown, the delivery cap and observability are all
-evilflowers-worker's, pinned to a commit in `pyproject.toml` (`[tool.uv.sources]`). To move the pin, change `rev` and
-run `uv lock --upgrade-package evilflowers-worker`.
+evilflowers-worker's. `pyproject.toml` (`[tool.uv.sources]`) references the kit's `master` branch. CI resolves it
+afresh on every build ([Build and deploy](#build-and-deploy)). The `uv.lock` in git only decides what a local
+`uv sync` installs; run `uv lock --upgrade-package evilflowers-worker` to get the current kit locally.
 
 ## Development
 
@@ -179,11 +180,37 @@ carry `evilflowers.digitalizer.run_id` / `job_id`.
 | push to `main` | test, push `:main` + `:sha-<short>` |
 | tag `v*.*.*` | test, push `:<version>` + `:sha-<short>` |
 | pull request | test, build (no push) |
+| nightly, 02:17 UTC (`nightly.yml`) | as a push to `develop` against the kit's current `master`; skipped when `:develop` already holds that commit and that worker revision |
 
 The `deploy` job runs on the self-hosted runner inside k3s (`runs-on: elvira-k3s`; knowledge base,
 `Cookbooks/CI-Runner`). It restarts `deployment/image` and waits for the rollout. It fails unless every running pod
 uses the digest it just pushed. The first deploy needs the dev instance pinned to `:develop` and this repo in the
 runner group (EvilFlowersCatalog/knowledge#20).
+
+The kit is always current (`docs/diagrams/sequence-nightly-build`):
+
+- **Every run** resolves the kit's `master` with `uv lock --upgrade-package evilflowers-worker`, tests against it,
+  and builds the image from exactly the lock it tested. Nothing is committed back.
+- **Nightly** (`.github/workflows/nightly.yml`, 02:17 UTC) dispatches `docker-publish.yml` on `develop` with
+  `nightly: true`. It also runs by hand, or on a `repository_dispatch` of type `evilflowers-worker-pushed`.
+  - When `:develop` already holds this commit and this worker revision, the run builds and restarts nothing.
+  - Otherwise it builds and deploys to `evilflowers-dev`.
+  - A failed test stops it before the build, so dev keeps the last good image.
+  - It dispatches rather than pushes because GitHub runs `schedule` only on the default branch (`main`). The
+    trigger therefore starts with the first `develop` → `main` merge that contains it.
+- **To hold the kit** at a known-good commit, set `rev = "<sha>"` in place of `branch = "master"`.
+
+Every run records what it did in LGTM (`.github/scripts/otlp-event.sh`, OTLP/HTTP to the node's Alloy, from
+`service.name=github-actions`; the contract is knowledge `Proposals/CI-Deploy-Unification`, still proposed):
+
+- Every deploy is a Loki record and a Tempo span `deploy`. They carry the commit, the run, the digest,
+  `evilflowers.worker.revision` and `evilflowers.deploy.reason`.
+  Query: `{service_name="github-actions"} | event_name="deployment" | k8s_deployment_name="image"`.
+- Every nightly run is a Loki record whose `evilflowers.outcome` is `unchanged`, `deployed`, `failed` or `cancelled`.
+  Query: `{service_name="github-actions"} | event_name="nightly.build"`.
+- The image carries the label `org.evilflowers.worker.revision`.
+
+Telemetry never fails a job: when no receiver answers, the step only warns.
 
 The image's start command is `celery -A evilflowers_image.worker worker --loglevel=INFO -E --concurrency=1`, on the
 prefork pool; the settings choose the queues (`IMAGE_QUEUE`, or the standalone pair). With one child, Flower can still inspect the worker during a long
