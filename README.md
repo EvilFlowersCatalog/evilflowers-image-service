@@ -16,7 +16,7 @@ The task names, queues and argument shapes are a contract with their callers (`t
 
 | Task | Queue | Sent by | Does |
 |---|---|---|---|
-| `evilflowers_image.figures` | `evilflowers_image` (`IMAGE_QUEUE`) | analyzer, kwargs `run_id, source, output_dir, regions[, job, attempt]` (`RegionsJob`) | Crops, gates, decides and optionally describes each figure region. Posts them to `/regions`, then reports `/jobs/<job>`. |
+| `evilflowers_image.figures` | `evilflowers.image` (`IMAGE_QUEUE`) and, while it drains, `evilflowers_image` (`IMAGE_LEGACY_QUEUE`; empty turns it off) | analyzer, kwargs `run_id, source, output_dir, regions[, job, attempt]` (`RegionsJob`) | Crops, gates, decides and optionally describes each figure region. Posts them to `/regions`, then reports `/jobs/<job>`. |
 | `evilflowers_image.standalone.figures` | `evilflowers_image.standalone`, `evilflowers_image.standalone.interactive` (`IMAGE_STANDALONE=1`) | books digitalizer, `StandaloneFiguresJob` + `link` / `link_error` | The same on cleaned leaf images. Writes the crops and `figures.json` into `output_dir`, then the outcome file. No catalog. |
 
 `regions` is `[{page, seq, bbox: {x0, y0, x1, y1}, caption}]`: page fractions with a top-left origin on the 1-based
@@ -117,8 +117,8 @@ docs/diagrams/         `sequence-figure-decision`, `sequence-nightly-build` (.pu
 ```
 
 The Celery configuration, the catalog client, the job protocol, shutdown, the delivery cap and observability are all
-evilflowers-worker's. `pyproject.toml` (`[tool.uv.sources]`) references the kit's `master` branch. CI resolves it
-afresh on every build ([Build and deploy](#build-and-deploy)). The `uv.lock` in git only decides what a local
+evilflowers-worker's. `pyproject.toml` (`[tool.uv.sources]`) references the kit's `master` branch. CI locks the kit
+ref its branch follows afresh on every build ([Build and deploy](#build-and-deploy)). The `uv.lock` in git only decides what a local
 `uv sync` installs; run `uv lock --upgrade-package evilflowers-worker` to get the current kit locally.
 
 ## Development
@@ -180,40 +180,50 @@ carry `evilflowers.digitalizer.run_id` / `job_id`.
 | push to `main` | test, push `:main` + `:sha-<short>` |
 | tag `v*.*.*` | test, push `:<version>` + `:sha-<short>` |
 | pull request | test, build (no push) |
-| nightly, 02:17 UTC (`nightly.yml`) | as a push to `develop` against the kit's current `master`; skipped when `:develop` already holds that commit and that worker revision |
+| nightly, 02:17 UTC (`nightly.yml`) | only when the kit's `master` differs from the kit in `:develop`: as a push to `develop` (`reason=nightly`) |
 
 The `deploy` job runs on the self-hosted runner inside k3s (`runs-on: elvira-k3s`; knowledge base,
 `Cookbooks/CI-Runner`). It restarts `deployment/image` and waits for the rollout. It fails unless every running pod
 uses the digest it just pushed. The first deploy needs the dev instance pinned to `:develop` and this repo in the
 runner group (EvilFlowersCatalog/knowledge#20).
 
-The kit is always current (`docs/diagrams/sequence-nightly-build`):
+Which kit a build gets follows one rule in every kit consumer (EvilFlowersCatalog/evilflowers-worker#13;
+`docs/diagrams/sequence-nightly-build`):
 
-- **Every run** resolves the kit's `master` with `uv lock --upgrade-package evilflowers-worker`, tests against it,
-  and builds the image from exactly the lock it tested. Nothing is committed back.
-- **Nightly** (`.github/workflows/nightly.yml`, 02:17 UTC) dispatches `docker-publish.yml` on `develop` with
-  `nightly: true`. It also runs by hand, or on a `repository_dispatch` of type `evilflowers-worker-pushed`.
-  - When `:develop` already holds this commit and this worker revision, the run builds and restarts nothing.
-  - Otherwise it builds and deploys to `evilflowers-dev`.
-  - A failed test stops it before the build, so dev keeps the last good image.
-  - It dispatches rather than pushes because GitHub runs `schedule` only on the default branch (`main`). The
-    trigger therefore starts with the first `develop` → `main` merge that contains it.
-- **To hold the kit** at a known-good commit, set `rev = "<sha>"` in place of `branch = "master"`.
+| This repository's ref | evilflowers-worker ref |
+|---|---|
+| `develop`, PRs, other branches | `master` head |
+| `main`, tags `v*.*.*` | the newest release tag `v*.*.*` (none found fails the build) |
+| repository variable `KIT_REF` set | that ref, for every build (a hold on a known-good tag) |
 
-Every run records what it did in LGTM (`.github/scripts/otlp-event.sh`, OTLP/HTTP to the node's Alloy, from
-`service.name=github-actions`; the contract is knowledge `Proposals/CI-Deploy-Unification`, still proposed):
+- **Every run** locks that ref with `.github/scripts/resolve-worker.sh` (`uv lock --upgrade-package
+  evilflowers-worker`), tests against it, and builds the image from exactly the lock it tested. Nothing is committed
+  back. Cut a kit tag before merging `develop` → `main` when `develop` uses kit API that only `master` has.
+- **Nightly** (`.github/workflows/nightly.yml`, 02:17 UTC) compares the kit's `master` head (`git ls-remote`) with
+  the label `sk.stuba.elvira.evilflowers-worker.revision` of `:develop`.
+  - Same, or `KIT_REF` set: nothing runs (no tests, no restart).
+  - Different, no label, or the `force` input: it dispatches `docker-publish.yml` on `develop` with `reason=nightly`,
+    which tests, builds and deploys to `evilflowers-dev`. A failed test stops it before the build, so dev keeps the
+    last good image.
+  - A failing nightly opens one issue per streak (`nightly: evilflowers-worker <sha> breaks the image service`); the
+    next failing night comments on it.
+  - A push to `develop` already rebuilds on the kit's current `master`, so this repository's own commits need no
+    nightly. GitHub runs `schedule` only on the default branch (`main`), so the cron starts with the first
+    `develop` → `main` merge that contains it; until then, run it by hand.
+- The image carries the labels `sk.stuba.elvira.evilflowers-worker.revision` and `.ref`, and the env
+  `EVILFLOWERS_WORKER_REVISION`.
 
-- Every deploy is a Loki record and a Tempo span `deploy`. They carry the commit, the run, the digest,
-  `evilflowers.worker.revision` and `evilflowers.deploy.reason`.
-  Query: `{service_name="github-actions"} | event_name="deployment" | k8s_deployment_name="image"`.
-- Every nightly run is a Loki record whose `evilflowers.outcome` is `unchanged`, `deployed`, `failed` or `cancelled`.
-  Query: `{service_name="github-actions"} | event_name="nightly.build"`.
-- The image carries the label `org.evilflowers.worker.revision`.
+Every deploy, succeeded or failed, is an LGTM event (`.github/scripts/otlp-event.sh`, OTLP/HTTP to the node's Alloy,
+from `service.name=github-actions`; the contract is knowledge `Proposals/CI-Deploy-Unification`, still proposed): a
+Loki record and a Tempo span `deploy`. They carry the commit, the run, the digest, `evilflowers.worker.revision`,
+`evilflowers.worker.ref` and `evilflowers.deploy.trigger` (`push`, `nightly` or `manual`).
+Query: `{service_name="github-actions"} | event_name="deployment" | k8s_deployment_name="image"`.
 
 Telemetry never fails a job: when no receiver answers, the step only warns.
 
 The image's start command is `celery -A evilflowers_image.worker worker --loglevel=INFO -E --concurrency=1`, on the
-prefork pool; the settings choose the queues (`IMAGE_QUEUE`, or the standalone pair). With one child, Flower can still inspect the worker during a long
+prefork pool; the settings choose the queues (`IMAGE_QUEUE` + `IMAGE_LEGACY_QUEUE`, or the standalone pair), so
+the CMD has no `--queues` (one there would make the standalone Deployment consume the catalog's queues). With one child, Flower can still inspect the worker during a long
 book, which it cannot do with `--pool=solo`. The image also ships a one-line `/app/src/worker.py` shim, so the dev
 manifest's old `celery --workdir src -A worker …` args keep working until knowledge#20 changes them.
 
@@ -226,7 +236,7 @@ evilflowers-worker's (`evilflowers_worker.shutdown`), and nothing in the image o
 2. A running book goes on for up to `WORKER_SOFT_SHUTDOWN_TIMEOUT` seconds. If it finishes, it is acknowledged and the
    worker exits, so a finished book is not done again.
 3. Otherwise the job is cancelled. The message is not yet acknowledged, so it goes straight back on
-   `evilflowers_image` instead of waiting out `BROKER_VISIBILITY_TIMEOUT`. If the cancel takes longer than
+   the queue it came from instead of waiting out `BROKER_VISIBILITY_TIMEOUT`. If the cancel takes longer than
    `WORKER_CANCEL_TIMEOUT`, the worker requeues the message itself and exits.
 
 A deliberate requeue does not count towards `MAX_DELIVERIES`; a worker that dies (OOM) does. The kit's own test suite

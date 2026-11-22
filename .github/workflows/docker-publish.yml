@@ -5,17 +5,20 @@
 #   tag v*.*.*       → test, push :<version> :sha-<short>         (no deploy)
 #   pull request     → test, build (no push)
 #   manual           → as a push of the chosen ref
-#   nightly          → nightly.yml dispatches this on develop with `nightly: true`: as a push to develop, but
-#                      skipped when :develop already holds this commit and this evilflowers-worker revision
+#   nightly          → nightly.yml dispatches this on develop (reason=nightly) only when evilflowers-worker `master`
+#                      has moved past the commit in :develop; as a push to develop. A failing nightly opens an issue.
 #
-# evilflowers-worker is referenced by branch (`master`, pyproject.toml). Every run resolves that branch afresh
-# (`uv lock --upgrade-package evilflowers-worker` in `test`), tests against it, and builds the image from exactly
-# the lock it tested (artifact `uv-lock`). The resolved commit is the image label org.evilflowers.worker.revision.
-# Nothing is committed back: the uv.lock in git is only what a local `uv sync` installs.
+# Every run builds on the newest evilflowers-worker of the ref its branch follows (.github/scripts/resolve-worker.sh,
+# rule 2 of EvilFlowersCatalog/evilflowers-worker#13: develop and PRs follow the kit's `master`, main and tags its
+# newest release tag v*.*.*, from v0.1.0 on; the repository variable KIT_REF holds every build on one ref). `test`
+# locks it, tests against it and hands that uv.lock + pyproject.toml to `build-and-push` (artifact), so the tested and
+# the shipped kit are the same. The resolved lock is never committed; the uv.lock in git is only what a local
+# `uv sync` installs. The image carries the kit as labels sk.stuba.elvira.evilflowers-worker.{revision,ref} and as
+# env EVILFLOWERS_WORKER_REVISION.
 #
 # Every deploy, succeeded or failed, is an LGTM event (.github/scripts/otlp-event.sh): a Loki log record and a
-# Tempo span `deploy` from service.name=github-actions, carrying the commit, digest and evilflowers-worker revision.
-# Every nightly run is one more record, `nightly.build`, with its outcome (unchanged, deployed, failed, cancelled).
+# Tempo span `deploy` from service.name=github-actions (event.name=deployment), carrying the commit, digest,
+# evilflowers.worker.{revision,ref} and evilflowers.deploy.trigger (push | nightly | manual).
 #
 # Deploy (contract: knowledge base, Cookbooks/Deploy-a-Service §4 and CI-Runner): the dev
 # Deployment `image` runs this image on a floating tag with imagePullPolicy Always, so a new
@@ -40,13 +43,9 @@ on:
   workflow_dispatch:
     inputs:
       reason:
-        description: Why this run (recorded in the deploy event)
-        required: false
+        description: Why this run (recorded in the deploy event as evilflowers.deploy.trigger; nightly.yml sends nightly)
+        type: string
         default: manual
-      nightly:
-        description: Skip the build and deploy when the image already holds this commit and worker revision
-        type: boolean
-        default: false
 
 # Concurrency is per job, not per workflow: a newer push to the same ref cancels the older
 # test/build, while `deploy` has its own group that never cancels, so a rollout in progress
@@ -76,28 +75,29 @@ jobs:
     env:
       TEST_REDIS_URL: redis://localhost:6379/15
     outputs:
-      worker-rev: ${{ steps.worker.outputs.rev }}
+      worker-revision: ${{ steps.worker.outputs.revision }}
+      worker-ref: ${{ steps.worker.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
           enable-cache: true
-      # The kit's master as of now. With `rev = "<sha>"` in place of `branch = "master"` (a hold on a known-good
-      # commit), this resolves to that commit.
-      - name: Resolve evilflowers-worker master
+      # The kit ref this branch follows (develop: master; main and tags: the kit's newest release tag), locked for
+      # this run only. The script is the proposed shared `resolve-worker` action (evilflowers-actions#1).
+      - name: Resolve evilflowers-worker
         id: worker
-        run: |
-          uv lock --upgrade-package evilflowers-worker
-          rev=$(grep -o 'evilflowers-worker?[^#"]*#[0-9a-f]*' uv.lock | head -n1 | cut -d'#' -f2)
-          [ -n "$rev" ] || { echo "::error::no evilflowers-worker in uv.lock"; exit 1; }
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-          echo "evilflowers-worker: $rev"
-      # build-and-push builds from this exact lock, so the image holds the kit that was tested.
+        env:
+          # A hold (repository variable): every build uses this kit ref, e.g. a known-good tag while master is broken.
+          KIT_REF: ${{ vars.KIT_REF }}
+        run: bash .github/scripts/resolve-worker.sh
+      # build-and-push builds from exactly this lock (and the pyproject.toml it was resolved from).
       - uses: actions/upload-artifact@v4
         with:
           name: uv-lock
-          path: uv.lock
+          path: |
+            uv.lock
+            pyproject.toml
           retention-days: 7
       # Core + dev group only (pyproject.toml).
       - name: Install
@@ -119,15 +119,16 @@ jobs:
       contents: read
       packages: write
     env:
-      WORKER_REV: ${{ needs.test.outputs.worker-rev }}
+      WORKER_REVISION: ${{ needs.test.outputs.worker-revision }}
+      WORKER_REF: ${{ needs.test.outputs.worker-ref }}
     outputs:
       digest: ${{ steps.build.outputs.digest }}
-      skipped: ${{ steps.current.outputs.skip }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # The lock `test` resolved and tested, over the committed one: the Dockerfile installs from it (--frozen).
       - name: The tested uv.lock
         uses: actions/download-artifact@v4
         with:
@@ -144,30 +145,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Nightly only: nothing new since the last image of this branch → no build, no restart.
-      - name: Already built?
-        id: current
-        if: inputs.nightly
-        run: |
-          image="${REGISTRY}/${IMAGE_NAME,,}:${GITHUB_REF_NAME}"
-          # One image, or an index with an attestation next to it: take the config that has labels.
-          labels=$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' 2>/dev/null \
-            | jq -c 'if has("config") then .config.Labels else ([.[] | .config.Labels // empty] | first) end // {}' \
-            || echo '{}')
-          built_worker=$(jq -r '."org.evilflowers.worker.revision" // ""' <<< "$labels")
-          built_commit=$(jq -r '."org.opencontainers.image.revision" // ""' <<< "$labels")
-          echo "$image: commit ${built_commit:-?}, evilflowers-worker ${built_worker:-?}"
-          if [ "$built_worker" = "$WORKER_REV" ] && [ "$built_commit" = "$GITHUB_SHA" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "### Nightly: current" >> "$GITHUB_STEP_SUMMARY"
-            echo "\`$image\` already holds commit \`${GITHUB_SHA::7}\` and evilflowers-worker \`${WORKER_REV::7}\`; nothing built or deployed." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Extract metadata for Docker
         id: meta
-        if: steps.current.outputs.skip != 'true'
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -176,12 +155,13 @@ jobs:
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=sha
+          # The nightly compares the revision label of :develop with the kit's master (nightly.yml).
           labels: |
-            org.evilflowers.worker.revision=${{ env.WORKER_REV }}
+            sk.stuba.elvira.evilflowers-worker.revision=${{ env.WORKER_REVISION }}
+            sk.stuba.elvira.evilflowers-worker.ref=${{ env.WORKER_REF }}
 
       - name: Build and push Docker image
         id: build
-        if: steps.current.outputs.skip != 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -191,13 +171,14 @@ jobs:
           # The dependency layer rarely changes; reuse it across runs.
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          # Recorded in every extraction run's provenance (IP-018) and as the
-          # OpenTelemetry service.version of the worker.
+          # IMAGE_TAG: recorded in every extraction run's provenance (IP-018) and as the OpenTelemetry
+          # service.version of the worker. EVILFLOWERS_WORKER_REVISION: the kit commit, as env in the container.
           build-args: |
             IMAGE_TAG=${{ github.ref_name }}@${{ github.sha }}
+            EVILFLOWERS_WORKER_REVISION=${{ env.WORKER_REVISION }}
 
       - name: Summary
-        if: github.event_name != 'pull_request' && steps.current.outputs.skip != 'true'
+        if: github.event_name != 'pull_request'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -208,15 +189,13 @@ jobs:
             echo '```'
             echo "$TAGS"
             echo "digest: $DIGEST"
-            echo "evilflowers-worker: $WORKER_REV"
+            echo "evilflowers-worker: $WORKER_REF $WORKER_REVISION"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: [ test, build-and-push ]
-    if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
-      && needs.build-and-push.outputs.skipped != 'true'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
     runs-on: elvira-k3s            # ARC scale set in k3s (knowledge: roles/github_runner)
     environment:
       name: development
@@ -230,7 +209,10 @@ jobs:
       # Space-separated Deployments that run this image.
       DEPLOYMENTS: image
       DIGEST: ${{ needs.build-and-push.outputs.digest }}
-      WORKER_REV: ${{ needs.test.outputs.worker-rev }}
+      WORKER_REVISION: ${{ needs.test.outputs.worker-revision }}
+      WORKER_REF: ${{ needs.test.outputs.worker-ref }}
+      # push / nightly / manual: what started this deploy.
+      TRIGGER: ${{ github.event_name == 'workflow_dispatch' && inputs.reason || github.event_name }}
     steps:
       # The local kubectl action and the event script only.
       - uses: actions/checkout@v4
@@ -285,8 +267,6 @@ jobs:
           SPAN_NAME: deploy
           START_NS: ${{ env.DEPLOY_START_NS }}
           OTLP_FALLBACK_SELECTOR: app.kubernetes.io/name=image
-          TRIGGER: ${{ github.event_name }}
-          REASON: ${{ inputs.reason || github.event_name }}
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
         run: |
           export BODY="deployment ${DEPLOYMENTS} ${OUTCOME}"
@@ -295,23 +275,20 @@ jobs:
           evilflowers.deployments=${DEPLOYMENTS}
           container.image.name=${IMAGE}
           oci.manifest.digest=${DIGEST}
-          evilflowers.worker.revision=${WORKER_REV}
-          evilflowers.deploy.trigger=${TRIGGER}
-          evilflowers.deploy.reason=${REASON}"
+          evilflowers.worker.revision=${WORKER_REVISION}
+          evilflowers.worker.ref=${WORKER_REF}
+          evilflowers.deploy.trigger=${TRIGGER}"
           bash .github/scripts/otlp-event.sh
 
       - name: Summary
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-          TRIGGER: ${{ github.event_name }}
-          REASON: ${{ inputs.reason || 'push' }}
         run: |
           {
-            echo "### Deploy to ${NAMESPACE}: ${JOB_STATUS}"
+            echo "### Deploy to ${NAMESPACE}: ${JOB_STATUS} (${TRIGGER})"
             echo
-            echo "Digest \`${DIGEST}\`, commit \`${GITHUB_SHA::7}\`, evilflowers-worker \`${WORKER_REV::7}\`."
-            echo "Trigger: ${TRIGGER} (${REASON})."
+            echo "Digest \`${DIGEST}\`, commit \`${GITHUB_SHA::7}\`, evilflowers-worker ${WORKER_REF} \`${WORKER_REVISION::7}\`."
             echo
             echo '```'
             kubectl -n "$NAMESPACE" get pods -o wide \
@@ -324,52 +301,33 @@ jobs:
             echo "- Mimir: \`image_task_duration_seconds_bucket\`, \`image_job_outcome_total\`, \`image_figures_regions_total\`"
             echo "- Pyroscope: \`{service_name=\"image\", namespace=\"${NAMESPACE}\"}\`"
             echo "- Deploys: \`{service_name=\"github-actions\"} | event_name=\"deployment\" | k8s_deployment_name=\"image\"\`"
-            echo "- Nightly: \`{service_name=\"github-actions\"} | event_name=\"nightly.build\"\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # One record per nightly run, whatever happened, so a quiet night is visible too.
-  nightly-record:
+  # A nightly run that fails (most likely: the new evilflowers-worker master breaks the image service) becomes an
+  # issue. One open issue per streak: the next failing night comments on it instead of opening another.
+  report-nightly-failure:
     needs: [ test, build-and-push, deploy ]
-    if: always() && inputs.nightly
-    runs-on: elvira-k3s            # inside k3s: the node's Alloy receives OTLP (knowledge: CI-Runner)
+    if: failure() && github.event_name == 'workflow_dispatch' && inputs.reason == 'nightly'
+    runs-on: ubuntu-latest
     permissions:
-      contents: read     # checkout of .github (kubectl action, event script)
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REVISION: ${{ needs.test.outputs.worker-revision }}
+      RESULTS: "test=${{ needs.test.result }} build=${{ needs.build-and-push.result }} deploy=${{ needs.deploy.result }}"
     steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github
+      - run: |
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="The nightly build on evilflowers-worker \`${REVISION:-unresolved}\` failed (${RESULTS}).
+          dev keeps running the previous image.
 
-      # Only to find a node's Alloy while the runner pods lack ELVIRA_OTLP_HTTP_ENDPOINT / HOST_IP.
-      - uses: ./.github/actions/kubectl
-
-      - name: Record the nightly build in LGTM
-        env:
-          EVENT_NAME: nightly.build
-          ENVIRONMENT: development
-          NAMESPACE: evilflowers-dev
-          OTLP_FALLBACK_SELECTOR: app.kubernetes.io/name=image
-          TEST: ${{ needs.test.result }}
-          BUILD: ${{ needs.build-and-push.result }}
-          DEPLOY: ${{ needs.deploy.result }}
-          SKIPPED: ${{ needs.build-and-push.outputs.skipped }}
-          WORKER_REV: ${{ needs.test.outputs.worker-rev }}
-        run: |
-          if [ "$TEST" = cancelled ] || [ "$BUILD" = cancelled ] || [ "$DEPLOY" = cancelled ]; then
-            OUTCOME=cancelled
-          elif [ "$TEST" != success ] || [ "$BUILD" != success ]; then
-            OUTCOME=failed
-          elif [ "$SKIPPED" = true ]; then
-            OUTCOME=unchanged
-          elif [ "$DEPLOY" = success ]; then
-            OUTCOME=deployed
+          - Run: ${run_url}
+          - Kit commit: https://github.com/EvilFlowersCatalog/evilflowers-worker/commit/${REVISION}
+          - Reproduce: \`uv lock --upgrade-package evilflowers-worker && uv run pytest\`"
+          existing=$(gh issue list --state open --search 'in:title "nightly: evilflowers-worker"' --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
           else
-            OUTCOME=failed
+            gh issue create --title "nightly: evilflowers-worker ${REVISION::7} breaks the image service" --body "$body"
           fi
-          export OUTCOME
-          export BODY="nightly build ${OUTCOME} (evilflowers-worker ${WORKER_REV::7})"
-          export ATTRS="k8s.deployment.name=image
-          evilflowers.worker.revision=${WORKER_REV}
-          evilflowers.nightly.test=${TEST}
-          evilflowers.nightly.build=${BUILD}
-          evilflowers.nightly.deploy=${DEPLOY}"
-          bash .github/scripts/otlp-event.sh

@@ -39,14 +39,20 @@ COPY --from=build /app/.venv /app/.venv
 RUN mkdir /app/src && echo "from evilflowers_image.worker import app  # noqa: F401" > /app/src/worker.py
 
 ARG IMAGE_TAG=dev
+# The evilflowers-worker commit CI locked and built with (also the image label
+# sk.stuba.elvira.evilflowers-worker.revision): which kit a running pod has, without reading its venv.
+ARG EVILFLOWERS_WORKER_REVISION=unknown
 # No REMAP_SIGTERM: SIGTERM (scale-in, rollout) is evilflowers-worker's shutdown. The job runs on for
 # WORKER_SOFT_SHUTDOWN_TIMEOUT, then it is cancelled and requeued at once (WORKER_CANCEL_TIMEOUT at most).
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
-    IMAGE_TAG=${IMAGE_TAG}
+    IMAGE_TAG=${IMAGE_TAG} \
+    EVILFLOWERS_WORKER_REVISION=${EVILFLOWERS_WORKER_REVISION}
 
 # Prefork with one child: Flower can inspect the worker while a book is being cropped (with --pool=solo it
-# cannot), and telemetry starts in the child (worker_process_init). No --queues: the settings choose them
-# (IMAGE_QUEUE, or with IMAGE_STANDALONE=1 both standalone queues); an interactive-only replica adds
-# `-Q evilflowers_image.standalone.interactive`.
+# cannot), and telemetry starts in the child (worker_process_init).
+# No --queues: the settings choose them: IMAGE_QUEUE (evilflowers.image) and, during the rename (#8, knowledge#14),
+# IMAGE_LEGACY_QUEUE (evilflowers_image); or with IMAGE_STANDALONE=1 both standalone queues. A `--queues` here would
+# make the digitalizer's Deployment of this image consume the catalog's queues. A Deployment that wants a subset
+# passes `-Q`, e.g. the interactive-only replica: `-Q evilflowers_image.standalone.interactive`.
 CMD ["celery", "-A", "evilflowers_image.worker", "worker", "--loglevel=INFO", "-E", "--concurrency=1"]

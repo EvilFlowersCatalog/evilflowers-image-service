@@ -6,12 +6,15 @@ change:
 =====================================  ==========================================  ===================================
 Task                                   Queue                                       Sent by
 =====================================  ==========================================  ===================================
-evilflowers_image.figures              ``IMAGE_QUEUE``                             analyzer (kwargs, ``RegionsJob``)
+evilflowers_image.figures              ``IMAGE_QUEUE`` (``evilflowers.image``)     analyzer (kwargs, ``RegionsJob``)
+                                       and ``IMAGE_LEGACY_QUEUE``
+                                       (``evilflowers_image``, while it drains)
 evilflowers_image.standalone.figures   ``evilflowers_image.standalone`` and        books digitalizer
                                        ``evilflowers_image.standalone.interactive``  (``StandaloneFiguresJob``)
 =====================================  ==========================================  ===================================
 
-One image, two Deployments. The catalog one consumes ``IMAGE_QUEUE`` on the catalog's Redis db. With
+One image, two Deployments. The catalog one consumes ``IMAGE_QUEUE`` and, during the rename (#8, knowledge#14),
+``IMAGE_LEGACY_QUEUE`` on the catalog's Redis db. With
 ``IMAGE_STANDALONE=1`` the worker consumes the two standalone queues instead (interactive first), on the
 digitalizer's db, and needs no catalog key; an interactive-only replica narrows them with ``-Q``.
 

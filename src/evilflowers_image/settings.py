@@ -15,8 +15,13 @@ from pydantic import AliasChoices, Field, SecretStr
 
 
 class Settings(WorkerSettings, JudgeSettings):
-    #: The catalog figures job. ``QUEUE`` is what the kit's test harness sets.
-    queue: str = Field("evilflowers_image", validation_alias=AliasChoices("IMAGE_QUEUE", "QUEUE"))
+    #: The catalog figures job (#8, knowledge#14: ``evilflowers.<service>``). Tasks routed by this app go here.
+    #: ``QUEUE`` is what the kit's test harness sets.
+    queue: str = Field("evilflowers.image", validation_alias=AliasChoices("IMAGE_QUEUE", "QUEUE"))
+    #: The pre-#8 queue, consumed next to ``queue`` while an analyzer that still sends to it drains (knowledge#14
+    #: rollout step 1). Empty (``IMAGE_LEGACY_QUEUE=``) consumes ``queue`` only; the default goes once the list stays
+    #: empty (rollout step 3).
+    legacy_queue: str = Field("evilflowers_image", validation_alias=AliasChoices("IMAGE_LEGACY_QUEUE"))
 
     # -- Standalone (books digitalizer, #7) --------------------------------------------------------------------------
     #: On: the worker consumes the two standalone queues instead of ``IMAGE_QUEUE`` and needs no catalog key. The
@@ -59,8 +64,11 @@ class Settings(WorkerSettings, JudgeSettings):
     caption_max_side: int = 1024
 
     def queues(self) -> list[str]:
-        """What this worker consumes: the catalog queue, or both standalone queues (interactive first)."""
-        return [self.interactive_queue, self.standalone_queue] if self.standalone else [self.queue]
+        """What this worker consumes: the catalog queue and its legacy name, or both standalone queues (interactive
+        first)."""
+        if self.standalone:
+            return [self.interactive_queue, self.standalone_queue]
+        return list(dict.fromkeys(name for name in (self.queue, self.legacy_queue) if name))
 
 
 @lru_cache

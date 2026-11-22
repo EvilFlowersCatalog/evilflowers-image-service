@@ -7,8 +7,9 @@ authors = [{ name = "Jakub Dubec", email = "jakub.dubec@stuba.sk" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     # The shared extraction-worker runtime: Celery app, job protocol, catalog client, shutdown, delivery cap,
-    # observability. Referenced by the kit's `master` branch ([tool.uv.sources]): CI resolves it afresh on every
-    # build and nightly (docker-publish.yml); uv.lock in git is only what a local `uv sync` installs. `judges`: the shared decider-vision client, bands and
+    # observability. Referenced by the kit's `master` branch ([tool.uv.sources]): CI locks the ref its branch follows
+    # on every build (.github/scripts/resolve-worker.sh: develop → master, main and tags → the newest release tag);
+    # uv.lock in git is only what a local `uv sync` installs. `judges`: the shared decider-vision client, bands and
     # budget (HTTP only, no package of its own).
     "evilflowers-worker[judges]",
     "celery[redis]>=5.6,<6",

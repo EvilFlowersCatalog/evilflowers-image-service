@@ -57,10 +57,23 @@ def test_decider_variables_left_empty_mean_off(monkeypatch):
     assert not settings.judges_enabled and Judges.from_settings(settings).decider_vision is None
 
 
+def test_the_catalog_worker_consumes_the_new_and_the_legacy_queue():
+    # knowledge#14 rollout step 1: evilflowers.image first, evilflowers_image while the analyzer's old routing drains.
+    assert Settings(_env_file=None).queues() == ["evilflowers.image", "evilflowers_image"]
+
+
+@pytest.mark.parametrize("legacy", ["", "evilflowers.image"])
+def test_an_empty_or_repeated_legacy_queue_consumes_the_new_one_only(monkeypatch, legacy):
+    monkeypatch.setenv("IMAGE_LEGACY_QUEUE", legacy)
+    assert Settings(_env_file=None).queues() == ["evilflowers.image"]
+
+
 def test_queue_routing_and_delivery_semantics():
-    conf = create_app("image", Settings(_env_file=None), include=["evilflowers_image.tasks"]).conf
-    assert conf.task_default_queue == "evilflowers_image"
-    assert conf.task_routes == {"evilflowers_image.*": {"queue": "evilflowers_image"}}
+    settings = Settings(_env_file=None)
+    conf = create_app("image", settings, include=["evilflowers_image.tasks"], queues=settings.queues()).conf
+    assert [queue.name for queue in conf.task_queues] == ["evilflowers.image", "evilflowers_image"]
+    assert conf.task_default_queue == "evilflowers.image"
+    assert conf.task_routes == {"evilflowers_image.*": {"queue": "evilflowers.image"}}
     assert conf.worker_prefetch_multiplier == 1
     assert conf.broker_transport_options == {"visibility_timeout": VISIBILITY_TIMEOUT}
     # Scale-in is the kit's (warm SIGTERM, then cancel and requeue); Celery's own soft shutdown is off.
