@@ -8,9 +8,8 @@
 #   nightly          → nightly.yml dispatches this on develop (reason=nightly) only when evilflowers-worker `master`
 #                      has moved past the commit in :develop; as a push to develop. A failing nightly opens an issue.
 #
-# Every run builds on the newest evilflowers-worker of the ref its branch follows (.github/scripts/resolve-worker.sh,
-# rule 2 of EvilFlowersCatalog/evilflowers-worker#13: develop and PRs follow the kit's `master`, main and tags its
-# newest release tag v*.*.*, from v0.1.0 on; the repository variable KIT_REF holds every build on one ref). `test`
+# Every run builds on the evilflowers-worker `master` head (.github/scripts/resolve-worker.sh): develop, main, tags
+# and PRs are all pinned to the kit's `master`; the repository variable KIT_REF holds every build on one ref. `test`
 # locks it, tests against it and hands that uv.lock + pyproject.toml to `build-and-push` (artifact), so the tested and
 # the shipped kit are the same. The resolved lock is never committed; the uv.lock in git is only what a local
 # `uv sync` installs. The image carries the kit as labels sk.stuba.elvira.evilflowers-worker.{revision,ref} and as
@@ -83,8 +82,8 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: true
-      # The kit ref this branch follows (develop: master; main and tags: the kit's newest release tag), locked for
-      # this run only. The script is the proposed shared `resolve-worker` action (evilflowers-actions#1).
+      # The kit's `master` head (every branch and tag), locked for this run only. The script is the proposed shared
+      # `resolve-worker` action (evilflowers-actions#1).
       - name: Resolve evilflowers-worker
         id: worker
         env:

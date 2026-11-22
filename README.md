@@ -117,8 +117,8 @@ docs/diagrams/         `sequence-figure-decision`, `sequence-nightly-build` (.pu
 ```
 
 The Celery configuration, the catalog client, the job protocol, shutdown, the delivery cap and observability are all
-evilflowers-worker's. `pyproject.toml` (`[tool.uv.sources]`) references the kit's `master` branch. CI locks the kit
-ref its branch follows afresh on every build ([Build and deploy](#build-and-deploy)). The `uv.lock` in git only decides what a local
+evilflowers-worker's. `pyproject.toml` (`[tool.uv.sources]`) references the kit's `master` branch. CI locks the kit's
+`master` head afresh on every build ([Build and deploy](#build-and-deploy)). The `uv.lock` in git only decides what a local
 `uv sync` installs; run `uv lock --upgrade-package evilflowers-worker` to get the current kit locally.
 
 ## Development
@@ -187,18 +187,16 @@ The `deploy` job runs on the self-hosted runner inside k3s (`runs-on: elvira-k3s
 uses the digest it just pushed. The first deploy needs the dev instance pinned to `:develop` and this repo in the
 runner group (EvilFlowersCatalog/knowledge#20).
 
-Which kit a build gets follows one rule in every kit consumer (EvilFlowersCatalog/evilflowers-worker#13;
-`docs/diagrams/sequence-nightly-build`):
+Which kit a build gets (`docs/diagrams/sequence-nightly-build`):
 
 | This repository's ref | evilflowers-worker ref |
 |---|---|
-| `develop`, PRs, other branches | `master` head |
-| `main`, tags `v*.*.*` | the newest release tag `v*.*.*` (none found fails the build) |
+| `develop`, `main`, tags `v*.*.*`, PRs, other branches | `master` head |
 | repository variable `KIT_REF` set | that ref, for every build (a hold on a known-good tag) |
 
 - **Every run** locks that ref with `.github/scripts/resolve-worker.sh` (`uv lock --upgrade-package
   evilflowers-worker`), tests against it, and builds the image from exactly the lock it tested. Nothing is committed
-  back. Cut a kit tag before merging `develop` → `main` when `develop` uses kit API that only `master` has.
+  back. Every build, prod included, is pinned to the kit's `master`; kit release tags are not used.
 - **Nightly** (`.github/workflows/nightly.yml`, 02:17 UTC) compares the kit's `master` head (`git ls-remote`) with
   the label `sk.stuba.elvira.evilflowers-worker.revision` of `:develop`.
   - Same, or `KIT_REF` set: nothing runs (no tests, no restart).

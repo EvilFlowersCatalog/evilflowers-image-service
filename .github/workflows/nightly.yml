@@ -4,8 +4,8 @@
 # The unified worker-kit nightly (rule 3 of EvilFlowersCatalog/evilflowers-worker#13; reference implementation:
 # evilflowers-analyzer-service): the same cron, label, dispatch input (reason=nightly), `force` input and failure issue
 # in every kit consumer, until it moves into evilflowers-actions as a reusable workflow (evilflowers-actions#1). It acts
-# on develop only: prod (main) follows the kit's release tags (.github/scripts/resolve-worker.sh) and is never rebuilt
-# by a schedule.
+# on develop only: main is also pinned to the kit's master (.github/scripts/resolve-worker.sh), but picks it up only
+# when main itself is built, never by a schedule.
 #
 #   1. evilflowers-worker `master` → its head commit (git ls-remote)
 #   2. the kit commit inside ghcr.io/…/evilflowers-image-service:develop (image label

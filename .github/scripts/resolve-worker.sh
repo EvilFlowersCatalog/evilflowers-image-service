@@ -1,40 +1,24 @@
 #!/usr/bin/env bash
-# Lock evilflowers-worker to the ref this build's branch follows, for this CI run only (nothing is committed).
+# Lock evilflowers-worker to the kit's `master` head, for this CI run only (nothing is committed).
 #
-# Rule 2 of EvilFlowersCatalog/evilflowers-worker#13, copied from evilflowers-analyzer-service's scripts/resolve-worker.sh
-# (the reference); it becomes the shared `resolve-worker` action of evilflowers-actions#1:
+# Every build of this repository (develop, main, tags v*.*.*, PRs, other branches) is pinned to the kit's `master`:
+# no release-tag resolution. The nightly rebuilds develop when master moves.
 #
-#   develop, PRs, other branches → the kit's `master` head (dev follows master; the nightly rebuilds when it moves)
-#   main / master, tags v*.*.*  → the kit's newest release tag v*.*.* (prod gets a kit commit that was released,
-#                                  v0.1.0 on 2026-11-22); no tag found is an error, never a silent `master`
-#   KIT_REF=<ref> in the env     → that ref (a hold on a known-good tag, or a test of a kit branch); in CI the
-#                                  repository variable KIT_REF, which also pauses the nightly
+#   KIT_REF=<ref> in the env → that ref instead (a hold on a known-good tag, or a test of a kit branch); in CI the
+#                              repository variable KIT_REF, which also pauses the nightly
 #
-# Edits [tool.uv.sources] in pyproject.toml only when the ref is not master (branch = "master" → tag = "<tag>"), then
-# runs `uv lock --upgrade-package evilflowers-worker`. The caller hands pyproject.toml + uv.lock to the image build.
+# Edits [tool.uv.sources] in pyproject.toml only when KIT_REF names a ref other than master (branch = "master" →
+# tag = "<tag>" or branch = "<branch>"), then runs `uv lock --upgrade-package evilflowers-worker`. The caller hands
+# pyproject.toml + uv.lock to the image build.
 #
-# Output ($GITHUB_OUTPUT, or stdout): ref (master | v1.2.3), revision (the 40-hex commit uv.lock pins).
+# Output ($GITHUB_OUTPUT, or stdout): ref (master, or KIT_REF), revision (the 40-hex commit uv.lock pins).
 set -euo pipefail
 
 cd "${PROJECT_DIR:-.}"
 kit_url="${KIT_URL:-https://github.com/EvilFlowersCatalog/evilflowers-worker}"
 out="${GITHUB_OUTPUT:-/dev/stdout}"
 
-ref="${KIT_REF:-}"
-if [ -z "$ref" ]; then
-  case "${GITHUB_REF:-}" in
-    refs/heads/main | refs/heads/master | refs/tags/*)
-      # Newest semver tag; peeled (^{}) lines and pre-releases (v1.2.0-rc1) are not releases.
-      ref=$(git ls-remote --tags --refs --sort=-version:refname "$kit_url" 'v*.*.*' \
-        | cut -f2 | sed 's#^refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
-      if [ -z "$ref" ]; then
-        echo "::error::no release tag v*.*.* found on evilflowers-worker; ${GITHUB_REF} only builds on a released kit"
-        exit 1
-      fi
-      ;;
-    *) ref=master ;;
-  esac
-fi
+ref="${KIT_REF:-master}"
 
 if [ "$ref" != master ]; then
   grep -q 'evilflowers-worker = { git = .*, branch = "master" }' pyproject.toml \
